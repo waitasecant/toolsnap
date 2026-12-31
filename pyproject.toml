@@ -1,7 +1,7 @@
 [project]
 name = "toolsnap"
 version = "0.1.4"
-description = "Record and replay LLM agent tool calls for deterministic testing"
+description = "Record and replay LLM agent tool calls to test agent trajectories without live tool backends"
 authors = [
     {name = "Himanshu",email = "waitasecant@gmail.com"}
 ]
@@ -9,7 +9,7 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = []
-keywords = ["agents", "testing", "tools", "llm", "deterministic"]
+keywords = ["agents", "testing", "tools", "llm", "replay"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",

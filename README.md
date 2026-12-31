@@ -99,7 +99,7 @@ def test_research_agent_trajectory():
 ```
 
 ```bash
-pytest test_agent.py   # tool backends free, LLM still runs, trajectory deterministic
+pytest test_agent.py   # tool backends replayed; the LLM still runs live, so see "Limitations" below
 ```
 
 ---
@@ -229,3 +229,16 @@ toolsnap stats fixtures/session.jsonl   # call counts, avg/p95 latency, errors
 toolsnap validate fixtures/session.jsonl
 toolsnap list
 ```
+
+---
+
+## Limitations
+
+Know these before relying on a replayed test:
+
+- **The LLM still runs live, so trajectories aren't deterministic.** Replay fixes what the *tools* return, not what the model decides. The same test can call tools in a different order or with different arguments from one run to the next, and every run costs model calls. A single trajectory assertion checks one sample of the agent's behaviour.
+- **Replay matches calls by position, not by arguments.** The Nth call to a tool gets the Nth recorded result, whatever arguments it was called with. If the model now calls `search("paris")` where the fixture recorded `search("london")`, it receives the London result with no warning. Assert the arguments you care about with `assert_called_with`.
+- **Results come back as JSON.** Pydantic models and dataclasses are stored with `model_dump()` / `asdict()` and replayed as `dict`s, so code that reads attributes (`result.temp`) behaves differently in replay.
+- **Only built-in exception types are re-raised as themselves.** A recorded custom exception (for example `RateLimited`) is replayed as `RuntimeError` with the original message.
+- **Tools are identified by function name.** Two different tools with the same `__name__` share one fixture entry.
+- **Wrapping patches the tool's module** (or the SDK tool object) for the duration of the `snap`/`replay` block or the pytest test. The original is restored afterwards.
