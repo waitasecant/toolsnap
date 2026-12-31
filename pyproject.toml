@@ -1,6 +1,6 @@
 [project]
 name = "toolsnap"
-version = "0.1.4"
+version = "0.1.5"
 description = "Record and replay LLM agent tool calls to test agent trajectories without live tool backends"
 authors = [
     {name = "Himanshu",email = "waitasecant@gmail.com"}
