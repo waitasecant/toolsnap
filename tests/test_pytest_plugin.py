@@ -222,6 +222,31 @@ def test_plugin_replay_mode_passes(pytester):
     pytester.runpytest("-v").assert_outcomes(passed=1)
 
 
+def test_plugin_fixture_restores_tools_after_each_test(pytester):
+    """A tool wrapped in one test must not stay replayed in the next test."""
+    _write_fixture(
+        pytester.path / "fixtures" / "search.jsonl",
+        _base_record("search", 0, kwargs={"q": "llm"}, result=["recorded"]),
+    )
+    pytester.makeconftest(_CONFTEST)
+    pytester.makepyfile("""
+        import pytest
+
+        def search(q):
+            return ["live"]
+
+        @pytest.mark.toolsnap_fixture("fixtures/search.jsonl")
+        def test_a_replays(toolsnap_session):
+            toolsnap_session.wrap(search)
+            assert search(q="llm") == ["recorded"]
+
+        def test_b_uses_real_tool():
+            assert search(q="anything") == ["live"]
+    """)
+
+    pytester.runpytest("-v", "-p", "no:randomly").assert_outcomes(passed=2)
+
+
 def test_plugin_record_mode_writes_fixture(pytester):
     """Agent test 2: --toolsnap-record writes a fresh fixture file."""
     pytester.makeconftest(_CONFTEST)

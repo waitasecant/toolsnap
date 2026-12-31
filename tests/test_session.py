@@ -397,15 +397,136 @@ def test_session_assert_call_order_failure(tmp_path):
         return 2
 
     with SnapSession.snap(fixture) as s:
-        b = s.wrap(b)  # b registered first → appears first in timeline
+        b = s.wrap(b)  # wrap order must not matter, only call order
         a = s.wrap(a)
         a()
         b()
 
+    s.assert_call_order(["a", "b"])
     with pytest.raises(AssertionError, match="assert_call_order"):
-        s.assert_call_order(
-            ["a", "b"]
-        )  # timeline is [b, a] → b consumed before b can follow a
+        s.assert_call_order(["b", "a"])
+
+
+def test_session_assert_call_order_interleaved_calls(tmp_path):
+    fixture = str(tmp_path / "s.jsonl")
+
+    def search(q):
+        return []
+
+    def summarize(text):
+        return ""
+
+    with SnapSession.snap(fixture) as s:
+        search = s.wrap(search)
+        summarize = s.wrap(summarize)
+        summarize("x")
+        search("a")
+        summarize("y")
+
+    s.assert_call_order(["summarize", "search", "summarize"])
+    with pytest.raises(AssertionError, match="assert_call_order"):
+        s.assert_call_order(["search", "summarize", "search"])
+
+    with SnapSession.replay(fixture) as r:
+        search = r.wrap(search)
+        summarize = r.wrap(summarize)
+        summarize("x")
+        search("a")
+    r.assert_call_order(["summarize", "search"])
+    with pytest.raises(AssertionError, match="assert_call_order"):
+        r.assert_call_order(["search", "summarize"])
+
+
+def search_tool(q):
+    return [q]
+
+
+def test_session_restores_module_attribute_after_block(tmp_path):
+    import sys
+
+    module = sys.modules[__name__]
+    original = module.search_tool
+    with SnapSession.snap(str(tmp_path / "s.jsonl")) as s:
+        s.wrap(search_tool)
+        assert module.search_tool is not original
+        module.search_tool("x")
+    assert module.search_tool is original
+
+    with SnapSession.replay(str(tmp_path / "s.jsonl")) as r:
+        r.wrap(search_tool)
+        assert module.search_tool("ignored") == ["x"]
+    assert module.search_tool is original
+    assert module.search_tool("live") == ["live"]
+
+
+def test_session_restore_removes_attribute_it_added(tmp_path):
+    import sys
+
+    def local_only(q):
+        return q
+
+    module = sys.modules[__name__]
+    assert not hasattr(module, "local_only")
+    with SnapSession.snap(str(tmp_path / "s.jsonl")) as s:
+        s.wrap(local_only)
+        assert hasattr(module, "local_only")
+    assert not hasattr(module, "local_only")
+
+
+def test_session_restores_sdk_tool_object(tmp_path):
+    def inner(q):
+        return [q]
+
+    class FakeStrandsTool:
+        __name__ = "lookup"
+
+        def __init__(self, fn):
+            self._tool_func = fn
+
+        def __call__(self, *args, **kwargs):
+            return self._tool_func(*args, **kwargs)
+
+    tool = FakeStrandsTool(inner)
+    with SnapSession.snap(str(tmp_path / "s.jsonl")) as s:
+        s.wrap(tool)
+        assert tool._tool_func is not inner
+        tool("x")
+    assert tool._tool_func is inner
+    s.assert_called("lookup", times=1)
+
+
+def test_session_restores_patches_when_block_raises(tmp_path):
+    import sys
+
+    module = sys.modules[__name__]
+    original = module.search_tool
+    with pytest.raises(ValueError):
+        with SnapSession.snap(str(tmp_path / "s.jsonl")) as s:
+            s.wrap(search_tool)
+            raise ValueError("agent crashed")
+    assert module.search_tool is original
+
+
+def test_session_snap_records_non_json_results(tmp_path):
+    from dataclasses import dataclass
+
+    @dataclass
+    class Weather:
+        city: str
+        temp: float
+
+    def get_weather(city):
+        return Weather(city=city, temp=21.5)
+
+    fixture = str(tmp_path / "s.jsonl")
+    with SnapSession.snap(fixture) as s:
+        get_weather = s.wrap(get_weather)
+        live = get_weather("oslo")
+    assert live == Weather(city="oslo", temp=21.5)  # caller still gets the real object
+
+    with SnapSession.replay(fixture) as r:
+        get_weather = r.wrap(get_weather)
+        assert get_weather("oslo") == {"city": "oslo", "temp": 21.5}
 
 
 def test_session_assert_raised_failure(tmp_path):

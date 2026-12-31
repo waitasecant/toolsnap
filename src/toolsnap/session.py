@@ -6,9 +6,11 @@ from typing import TypeVar, cast
 
 from .models import CallRecord
 from .replayer import UnexpectedToolCall, _resolve_exception
+from .serialize import auto_serialize
 from .store import CallStore
 
 _F = TypeVar("_F")
+_MISSING = object()
 
 
 # SDK inner-callable lookup.
@@ -56,33 +58,74 @@ class SnapSession:
         s.assert_called("search")
     """
 
-    def __init__(self, path: str, *, mode: str, strict: bool = True):
+    def __init__(
+        self,
+        path: str,
+        *,
+        mode: str,
+        strict: bool = True,
+        max_result_bytes: int = 0,
+    ):
         self._path = path
         self._mode = mode  # "snap" or "replay"
         self._strict = strict
+        self._max_result_bytes = max_result_bytes
         self._store = CallStore(path)
         self._index: dict[str, list[CallRecord]] = {}
         self._logs: dict[str, _CallLog] = {}
+        self._timeline: list[str] = []  # fn names in real call order, across all tools
+        self._patches: list[tuple[object, str, object]] = []  # (owner, attr, original)
 
     @classmethod
     @contextmanager
-    def snap(cls, path: str, *, strict: bool = True):
-        session = cls(path, mode="snap", strict=strict)
+    def snap(
+        cls,
+        path: str,
+        *,
+        strict: bool = True,
+        max_result_bytes: int = 0,
+    ):
+        session = cls(
+            path, mode="snap", strict=strict, max_result_bytes=max_result_bytes
+        )
         session._store.clear()  # fresh fixture on every snap run
-        yield session
+        try:
+            yield session
+        finally:
+            session.restore()
 
     @classmethod
     @contextmanager
     def replay(cls, path: str, *, strict: bool = True):
         session = cls(path, mode="replay", strict=strict)
         session._index = session._store.load_index()
-        yield session
+        try:
+            yield session
+        finally:
+            session.restore()
+
+    def restore(self) -> None:
+        """Undo every patch made by :meth:`wrap` (module attributes and SDK tool objects).
+
+        Called automatically when the ``snap``/``replay`` block or the pytest fixture ends,
+        so wrapped tools don't leak into later code or tests.
+        """
+        while self._patches:
+            owner, attr, original = self._patches.pop()
+            if original is _MISSING:
+                try:
+                    delattr(owner, attr)
+                except AttributeError:
+                    pass
+            else:
+                setattr(owner, attr, original)
 
     def wrap(self, fn: _F) -> _F:
         """
         Wrap *fn* for this session. For plain functions, returns a new callable and
         patches the module namespace. For SDK tool objects (Strands, LangChain), patches
         the inner callable in-place and returns the original object unchanged.
+        Patches are undone by :meth:`restore` when the session ends.
         """
         fn_name = getattr(fn, "__name__", repr(fn))
         if getattr(fn, "_is_snap_wrapped", False):
@@ -104,6 +147,7 @@ class SnapSession:
             else:
                 call_counts: dict[str, int] = {}
                 wrapped_inner = self._make_replay_wrapper(inner_fn, log, call_counts)
+            self._patches.append((fn, attr, inner_fn))
             setattr(fn, attr, wrapped_inner)
             return cast(_F, fn)
 
@@ -115,8 +159,28 @@ class SnapSession:
             wrapped = self._make_replay_wrapper(fn, log, call_counts)
         module = inspect.getmodule(fn)
         if module is not None:
+            self._patches.append((module, fn_name, getattr(module, fn_name, _MISSING)))
             setattr(module, fn_name, wrapped)
         return cast(_F, wrapped)
+
+    def _record(self, fn, args, kwargs, result, error, duration_ms, log: _CallLog):
+        import time
+
+        idx = len(log.calls)
+        log.record(list(args), kwargs, result, error)
+        self._timeline.append(log.fn_name)
+        self._store.append(
+            CallRecord(
+                call_index=idx,
+                fn=fn.__name__,
+                args=list(args),
+                kwargs=kwargs,
+                result=auto_serialize(result, self._max_result_bytes),
+                duration_ms=duration_ms,
+                ts=time.time(),
+                error=error,
+            )
+        )
 
     def _make_snap_wrapper(self, fn, log: _CallLog):
         import time
@@ -135,20 +199,7 @@ class SnapSession:
                     raise
                 finally:
                     duration_ms = (time.perf_counter() - t0) * 1000
-                    idx = len(log.calls)
-                    log.record(list(args), kwargs, result, error)
-                    self._store.append(
-                        CallRecord(
-                            call_index=idx,
-                            fn=fn.__name__,
-                            args=list(args),
-                            kwargs=kwargs,
-                            result=result,
-                            duration_ms=duration_ms,
-                            ts=time.time(),
-                            error=error,
-                        )
-                    )
+                    self._record(fn, args, kwargs, result, error, duration_ms, log)
                 return result
 
             return async_wrapper
@@ -165,20 +216,7 @@ class SnapSession:
                 raise
             finally:
                 duration_ms = (time.perf_counter() - t0) * 1000
-                idx = len(log.calls)
-                log.record(list(args), kwargs, result, error)
-                self._store.append(
-                    CallRecord(
-                        call_index=idx,
-                        fn=fn.__name__,
-                        args=list(args),
-                        kwargs=kwargs,
-                        result=result,
-                        duration_ms=duration_ms,
-                        ts=time.time(),
-                        error=error,
-                    )
-                )
+                self._record(fn, args, kwargs, result, error, duration_ms, log)
             return result
 
         return wrapper
@@ -199,9 +237,11 @@ class SnapSession:
                         )
                     result = await fn(*args, **kwargs)
                     log.record(list(args), kwargs, result, None)
+                    self._timeline.append(log.fn_name)
                     return result
                 record = records[idx]
                 log.record(list(args), kwargs, record.result, record.error)
+                self._timeline.append(log.fn_name)
                 if record.error:
                     exc_type = _resolve_exception(record.error["type"])
                     raise exc_type(record.error["message"])
@@ -222,9 +262,11 @@ class SnapSession:
                     )
                 result = fn(*args, **kwargs)
                 log.record(list(args), kwargs, result, None)
+                self._timeline.append(log.fn_name)
                 return result
             record = records[idx]
             log.record(list(args), kwargs, record.result, record.error)
+            self._timeline.append(log.fn_name)
             if record.error:
                 exc_type = _resolve_exception(record.error["type"])
                 raise exc_type(record.error["message"])
@@ -318,17 +360,7 @@ class SnapSession:
 
     def assert_call_order(self, fn_names: list[str]) -> None:
         """Assert the given function names were called in this order (not necessarily consecutive)."""
-        timeline: list[str] = []
-        # Build a flat timeline using call_index ordering stored in the log
-        all_fns = list(self._logs.keys())
-        events: list[tuple[int, str]] = []
-        for fn_name in all_fns:
-            log = self._logs[fn_name]
-            for i in range(len(log.calls)):
-                events.append((i, fn_name))
-        # Sort by call_index then fn_name for stable ordering within same index
-        events.sort(key=lambda x: x[0])
-        timeline = [fn for _, fn in events if fn in fn_names]
+        timeline = [fn for fn in self._timeline if fn in fn_names]
 
         # Check subsequence
         it = iter(timeline)

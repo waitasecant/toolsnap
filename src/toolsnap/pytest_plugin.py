@@ -160,3 +160,4 @@ def toolsnap_session(
         snap_session._index = snap_session._store.load_index()
 
     yield snap_session
+    snap_session.restore()
